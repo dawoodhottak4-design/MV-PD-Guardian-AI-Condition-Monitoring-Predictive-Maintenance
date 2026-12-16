@@ -176,6 +176,6 @@ def get_diagnostic_logs(asset_id: Optional[str] = None) -> pd.DataFrame:
         df = pd.read_sql_query("SELECT * FROM diagnostic_logs ORDER BY log_id DESC", conn)
     conn.close()
     return df
-```[cite: 141]
+[cite: 141]
 
 Jab yeh commit ho jaye to batayein, main aapko agli file **`core/signal_processing.py`** ka code de deta hoon[cite: 133, 140].
