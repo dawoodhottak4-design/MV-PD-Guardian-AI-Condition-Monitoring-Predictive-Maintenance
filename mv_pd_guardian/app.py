@@ -1,4 +1,3 @@
-import os
 import io
 import numpy as np
 import pandas as pd
@@ -32,9 +31,6 @@ from core.ml_pipeline import (
 from core.maintenance_engine import compute_health_and_maintenance
 from data.sample_schema import build_sample_csv_bytes
 
-# -----------------------------------------------------------------------------
-# Page Configuration & Industrial Grid Theme
-# -----------------------------------------------------------------------------
 st.set_page_config(
     page_title="MV-PD Guardian | AI Condition Monitoring & Predictive Maintenance",
     page_icon="⚡",
@@ -88,19 +84,15 @@ st.markdown("""
 
 init_db()
 
-# Session state initialization
 if "benchmark_results" not in st.session_state:
     st.session_state["benchmark_results"] = None
 if "benchmark_df" not in st.session_state:
     st.session_state["benchmark_df"] = None
 if "active_bundle" not in st.session_state:
     st.session_state["active_bundle"] = load_model_bundle(MODEL_SAVE_PATH)
-if "last_diag" not in st.session_state:
-    st.session_state["last_diag"] = None
 
 
 def ensure_trained_bundle(wavelet_name="sym7", use_fs=True, n_feat=12, use_tuned=True, apply_aug=False):
-    """Trains and saves a default model bundle if none exists yet."""
     if st.session_state["active_bundle"] is not None:
         return st.session_state["active_bundle"]
     df_bench, _ = build_benchmark_dataset(
@@ -121,9 +113,6 @@ def ensure_trained_bundle(wavelet_name="sym7", use_fs=True, n_feat=12, use_tuned
     return res["bundle"]
 
 
-# -----------------------------------------------------------------------------
-# Sidebar Controls
-# -----------------------------------------------------------------------------
 with st.sidebar:
     st.markdown("## ⚡ MV-PD Guardian")
     st.caption("Condition Monitoring & Predictive Maintenance for MV Cables & Switchgear")
@@ -150,9 +139,6 @@ with st.sidebar:
     st.caption("IEC 60270 / IEC 62478 • Edge-to-SCADA/GIS • SQLite Persistent")
 
 
-# -----------------------------------------------------------------------------
-# PAGE 1: Fleet & SCADA/GIS Overview
-# -----------------------------------------------------------------------------
 if page == "1. Fleet & SCADA/GIS Overview":
     st.title("⚡ MV Grid Fleet & SCADA/GIS Condition Overview")
     st.caption("Real-time visibility across Medium Voltage (MV) underground cables and metal-clad switchgear bays.")
@@ -202,9 +188,6 @@ if page == "1. Fleet & SCADA/GIS Overview":
     st.dataframe(logs_df.head(15), use_container_width=True, hide_index=True)
 
 
-# -----------------------------------------------------------------------------
-# PAGE 2: Live PD Signal & DWT Studio
-# -----------------------------------------------------------------------------
 elif page == "2. Live PD Signal & DWT Studio":
     st.title("📡 Live PD Signal Acquisition, Segmentation & DWT Studio")
     st.caption("Dual-mode ingestion: physics-informed power-cycle simulation OR CSV oscilloscope/DAQ upload, with 4-level Symlet DWT.")
@@ -244,7 +227,6 @@ elif page == "2. Live PD Signal & DWT Studio":
     with seg_c3:
         model_choice_live = st.selectbox("Classifier for Inference", ["Best Saved Model", "XGBoost (Tuned)", "Random Forest (Tuned)", "SVM (Medium Gaussian RBF)", "KNN (Tuned Uniform)"])
 
-    # Acquire waveform
     if input_mode == "Simulated Power Cycle":
         t_ms, v_kv, hfct_sig = generate_power_cycle_waveform(
             pd_type=sim_pd_type,
@@ -267,7 +249,6 @@ elif page == "2. Live PD Signal & DWT Studio":
             if input_mode == "Upload CSV Waveform":
                 st.info("No CSV uploaded yet — displaying default preview waveform. Download the sample CSV or upload your own to test ingestion.")
 
-    # Plot full power cycle + phase reference
     fig_wf = make_subplots(
         rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
         subplot_titles=("Applied MV Reference Waveform (kV)", "Acquired HFCT / PD Current Signal (p.u.)")
@@ -279,7 +260,6 @@ elif page == "2. Live PD Signal & DWT Studio":
     fig_wf.update_layout(height=420, template="plotly_dark", paper_bgcolor="#070B14", plot_bgcolor="#0F172A", margin=dict(l=20, r=20, t=40, b=20))
     st.plotly_chart(fig_wf, use_container_width=True)
 
-    # Segment pulses & extract 20 DWT features
     pulses = segment_pd_pulses(hfct_sig, threshold=seg_threshold, window_width=int(pulse_win), pre_trigger=50)
     st.markdown(f"**Segmented PD Pulses Detected:** `{len(pulses)}` (Window: `{pulse_win}` samples, Wavelet: `{wavelet_choice}`)")
 
@@ -297,12 +277,10 @@ elif page == "2. Live PD Signal & DWT Studio":
         chosen_clf = None if model_choice_live == "Best Saved Model" else model_choice_live
         pred_labels, probs = predict_from_features(feat_matrix, bundle, model_name=chosen_clf)
 
-        # Majority vote across segmented pulses
         counts_series = pd.Series(pred_labels).value_counts()
         dominant_pd = str(counts_series.index[0])
         mean_conf = float(np.mean(np.max(probs, axis=1)))
 
-        # Physical summary metrics for maintenance engine
         peak_amp = float(np.max(np.abs(hfct_sig)))
         est_charge_pc = round(float(np.clip(peak_amp * 4200.0 + len(pulses) * 4.5, 5.0, 650.0)), 1)
         period_s = max(1e-4, (t_ms[-1] - t_ms[0]) / 1000.0) if len(t_ms) > 1 else (1.0 / grid_freq)
@@ -326,7 +304,6 @@ elif page == "2. Live PD Signal & DWT Studio":
         r3.metric("Est. Apparent Charge", f"{est_charge_pc} pC")
         r4.metric("Health Index / RUL", f"HI {maint_info['health_index']}/5 ({maint_info['rul_years']} yrs)")
 
-        # DWT Sub-band decomposition chart on first pulse
         st.subheader(f"🔬 4-Level Symlet (`{wavelet_choice}`) Sub-Band Decomposition — Pulse #1")
         band_names = ["cD1", "cD2", "cD3", "cD4", "cA4"]
         fig_dwt = make_subplots(rows=5, cols=1, shared_xaxes=False, vertical_spacing=0.04, subplot_titles=band_names)
@@ -339,7 +316,6 @@ elif page == "2. Live PD Signal & DWT Studio":
         fig_dwt.update_layout(height=520, template="plotly_dark", paper_bgcolor="#070B14", plot_bgcolor="#0F172A", showlegend=False, margin=dict(l=20, r=20, t=30, b=20))
         st.plotly_chart(fig_dwt, use_container_width=True)
 
-        # Extracted 20-D feature table
         with st.expander("View Extracted 20-Dimensional DWT Feature Matrix (Mean, Std, Skewness, Kurtosis)"):
             feat_df = pd.DataFrame(feat_matrix, columns=FEATURE_NAMES)
             feat_df.insert(0, "Pulse_Idx", range(1, len(pulses) + 1))
@@ -365,9 +341,6 @@ elif page == "2. Live PD Signal & DWT Studio":
         st.warning("No pulses exceeded the selected threshold. Lower the threshold slider slightly to segment PD pulses.")
 
 
-# -----------------------------------------------------------------------------
-# PAGE 3: ML & Wavelet Benchmarking
-# -----------------------------------------------------------------------------
 elif page == "3. ML & Wavelet Benchmarking":
     st.title("🤖 Unsupervised Clustering, Feature Selection & Classifier Benchmarking")
     st.caption("Evaluate PCA vs. t-SNE + K-Means clustering, RFE + Mutual Information feature selection, and XGBoost / RF / SVM / KNN performance.")
@@ -494,9 +467,6 @@ elif page == "3. ML & Wavelet Benchmarking":
             st.plotly_chart(fig_tsne, use_container_width=True)
 
 
-# -----------------------------------------------------------------------------
-# PAGE 4: Asset Health & PdM Planner
-# -----------------------------------------------------------------------------
 elif page == "4. Asset Health & PdM Planner":
     st.title("🛠️ Asset Health Index (1–5), RUL & Predictive Maintenance Planner")
     st.caption("Tailored decision support for MV Underground Cables and MV Metal-Clad Switchgear.")
