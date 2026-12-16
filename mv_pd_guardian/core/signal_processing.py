@@ -250,5 +250,4 @@ def build_benchmark_dataset(
     df = pd.DataFrame(rows, columns=FEATURE_NAMES)
     df["PD_Class"] = labels
     return df, np.array(labels)
-[cite: 140]
 
