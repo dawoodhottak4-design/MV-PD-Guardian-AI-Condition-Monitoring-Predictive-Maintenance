@@ -280,6 +280,5 @@ def predict_from_features(
         probs = np.eye(3)[preds_idx]
     pred_labels = [IDX_TO_CLASS[int(i)] for i in preds_idx]
     return pred_labels, probs
-```[cite: 139]
+[cite: 139]
 
-Jab yeh commit ho jaye to batayein—main aapko agli file **`core/maintenance_engine.py`** ka code de deta hoon[cite: 138].
