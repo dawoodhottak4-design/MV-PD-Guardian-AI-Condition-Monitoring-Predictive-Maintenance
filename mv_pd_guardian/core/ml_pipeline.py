@@ -280,5 +280,4 @@ def predict_from_features(
         probs = np.eye(3)[preds_idx]
     pred_labels = [IDX_TO_CLASS[int(i)] for i in preds_idx]
     return pred_labels, probs
-[cite: 139]
 
