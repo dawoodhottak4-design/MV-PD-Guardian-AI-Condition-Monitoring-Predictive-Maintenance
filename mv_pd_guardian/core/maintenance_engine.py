@@ -181,3 +181,6 @@ def assess_asset_health(
         checklist=checklist,
         notes=notes,
     )
+def compute_health_and_maintenance(*args, **kwargs):
+    """Backward-compatible wrapper for app.py."""
+    return assess_asset_health(*args, **kwargs)
