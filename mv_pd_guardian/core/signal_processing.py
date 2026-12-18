@@ -366,3 +366,6 @@ def build_benchmark_dataset(
             rows.append(feats)
 
     return pd.DataFrame(rows)
+def compute_health_and_maintenance(*args, **kwargs):
+    """Backward-compatible wrapper for app.py."""
+    return assess_asset_health(*args, **kwargs)
