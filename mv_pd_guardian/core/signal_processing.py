@@ -299,3 +299,70 @@ def generate_power_cycle_waveform(
         pulse_fs_hz=pulse_fs_hz,
         seed=seed,
     )
+FEATURE_NAMES: List[str] = [
+    f"{band}_{stat}"
+    for band in ("cA4", "cD4", "cD3", "cD2", "cD1")
+    for stat in ("mean", "std", "skew", "kurt")
+]
+
+
+def generate_power_cycle_waveform(
+    defect_type: str = "Internal",
+    grid_freq_hz: float = 50.0,
+    cycles: int = 1,
+    samples_per_cycle: int = 25_000,
+    noise_std_pu: float = 0.002,
+    voltage_kv: float = 11.0,
+    pulse_fs_hz: float = PULSE_FS_HZ,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Backward-compatible wrapper for app.py."""
+    return simulate_power_cycle_waveform(
+        defect_type=defect_type,
+        grid_freq_hz=grid_freq_hz,
+        cycles=cycles,
+        samples_per_cycle=samples_per_cycle,
+        noise_std_pu=noise_std_pu,
+        voltage_kv=voltage_kv,
+        pulse_fs_hz=pulse_fs_hz,
+        seed=seed,
+    )
+
+
+def decompose_and_extract_features(
+    hfct_signal: np.ndarray,
+    wavelet: str = "sym7",
+    level: int = 4,
+):
+    """Return (coeffs, features_dict) for compatibility with app.py."""
+    sig = np.asarray(hfct_signal, dtype=np.float64)
+    coeffs = pywt.wavedec(sig, wavelet=wavelet, level=level)
+    features = extract_dwt_features(sig, wavelet=wavelet, level=level)
+    return coeffs, features
+
+
+def build_benchmark_dataset(
+    pulses_per_class: int = 60,
+    wavelet: str = "sym7",
+    fs_hz: float = PULSE_FS_HZ,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Generate labeled synthetic pulse DWT feature rows for benchmarking."""
+    rng = np.random.default_rng(seed)
+    rows = []
+
+    for label in DEFECT_TYPES:
+        for _ in range(int(pulses_per_class)):
+            amp_pu = float(rng.uniform(0.035, 0.14))
+            _, pulse = generate_single_pd_pulse(
+                defect_type=label,
+                fs_hz=fs_hz,
+                duration_s=4.0e-6,
+                amplitude_pu=amp_pu,
+                rng=rng,
+            )
+            feats = extract_dwt_features(pulse, wavelet=wavelet, level=4)
+            feats["label"] = label
+            rows.append(feats)
+
+    return pd.DataFrame(rows)
