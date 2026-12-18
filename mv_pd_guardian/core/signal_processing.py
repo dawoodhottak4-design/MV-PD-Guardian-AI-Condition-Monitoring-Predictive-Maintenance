@@ -270,3 +270,32 @@ def evaluate_waveform_metrics(
         measured_pdiv_ratio=pdiv_ratio,
         calibration_status=cal_status,
     )
+# Backward-compatible exports for app.py and ml_pipeline.py
+FEATURE_NAMES: List[str] = [
+    f"{band}_{stat}"
+    for band in ("cA4", "cD4", "cD3", "cD2", "cD1")
+    for stat in ("mean", "std", "skew", "kurt")
+]
+
+
+def generate_power_cycle_waveform(
+    defect_type: str = "Internal",
+    grid_freq_hz: float = 50.0,
+    cycles: int = 1,
+    samples_per_cycle: int = 25_000,
+    noise_std_pu: float = 0.002,
+    voltage_kv: float = 11.0,
+    pulse_fs_hz: float = PULSE_FS_HZ,
+    seed: Optional[int] = None,
+) -> pd.DataFrame:
+    """Backward-compatible wrapper around simulate_power_cycle_waveform."""
+    return simulate_power_cycle_waveform(
+        defect_type=defect_type,
+        grid_freq_hz=grid_freq_hz,
+        cycles=cycles,
+        samples_per_cycle=samples_per_cycle,
+        noise_std_pu=noise_std_pu,
+        voltage_kv=voltage_kv,
+        pulse_fs_hz=pulse_fs_hz,
+        seed=seed,
+    )
