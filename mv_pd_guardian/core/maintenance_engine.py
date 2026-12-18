@@ -1,146 +1,183 @@
-from typing import Dict, Any, Tuple
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
 
 
-HEALTH_LABELS = {
-    5: ("Very Good (As-New)", "#10B981"),
-    4: ("Good (Minor Activity)", "#38BDF8"),
-    3: ("Fair (Degrading)", "#F59E0B"),
-    2: ("Poor (High Risk)", "#F97316"),
-    1: ("Very Poor (Critical)", "#EF4444"),
-}
+HUMAN_IN_THE_LOOP_MANDATE: str = (
+    "Electrical isolation, switching, and equipment replacement decisions must "
+    "remain strictly under qualified utility personnel and approved SOPs."
+)
 
 
-def compute_health_and_maintenance(
+@dataclass
+class HealthAssessment:
+    asset_id: str
+    asset_type: str
+    pd_type: str
+    estimated_severity_index: float
+    pulse_rate_pps: float
+    operating_voltage_kv: float
+    measured_pdiv_kv: Optional[float]
+    measured_pdiv_ratio: Optional[float]
+    voltage_stress_factor: float
+    risk_score: float
+    health_index: int  # 1 (Critical) to 5 (As-New)
+    status_label: str
+    heuristic_remaining_life_years: float
+    life_basis: str
+    recommended_sensor: str
+    recommended_action: str
+    checklist: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+def _defect_weight(pd_type: str) -> float:
+    weights = {
+        "Corona": 0.85,
+        "Surface": 1.05,
+        "Internal": 1.25,
+    }
+    return weights.get(pd_type.strip().capitalize(), 1.0)
+
+
+def _age_factor(asset_type: str, age_years: float) -> float:
+    base_life = 28.0 if asset_type == "MV Cable" else 25.0
+    age = max(0.0, float(age_years))
+    return round(1.0 + 0.5 * min(1.5, age / base_life), 3)
+
+
+def _voltage_stress_factor(
+    operating_voltage_kv: float,
+    measured_pdiv_kv: Optional[float],
+) -> tuple[float, Optional[float], str]:
+    """
+    Compute stress factor without fabricating a measured PDIV ratio.
+    If measured_pdiv_kv is provided, use V_op / PDIV_meas directly.
+    Otherwise, use a conservative nominal-voltage context factor marked unmeasured.
+    """
+    op_kv = max(0.1, float(operating_voltage_kv))
+    if measured_pdiv_kv is not None and measured_pdiv_kv > 0:
+        ratio = round(op_kv / float(measured_pdiv_kv), 3)
+        stress = min(1.6, max(0.5, 0.7 + 0.6 * ratio))
+        return round(stress, 3), ratio, "Measured PDIV ratio available"
+
+    # Nominal MV class context only (e.g., 11 kV -> ~1.0, 33 kV -> ~1.18)
+    nominal_stress = min(1.35, max(0.9, 0.9 + 0.013 * op_kv))
+    return round(nominal_stress, 3), None, "PDIV unmeasured; using nominal voltage context"
+
+
+def _risk_to_health_index(risk_score: float) -> tuple[int, str]:
+    if risk_score >= 85.0:
+        return 1, "Critical (Immediate Engineering Review)"
+    if risk_score >= 65.0:
+        return 2, "Poor (High Risk)"
+    if risk_score >= 45.0:
+        return 3, "Fair (Moderate Risk)"
+    if risk_score >= 25.0:
+        return 4, "Good (Low Risk)"
+    return 5, "As-New (Nominal)"
+
+
+def _compute_heuristic_remaining_life(
+    asset_type: str,
+    age_years: float,
+    health_index: int,
+) -> tuple[float, str]:
+    """
+    Heuristic remaining-life estimate (NOT a validated predictive RUL model).
+    Combines a fixed service-life baseline with a Health Index upper cap.
+    """
+    base_life = 28.0 if asset_type == "MV Cable" else 25.0
+    age_remaining = max(0.5, base_life - max(0.0, float(age_years)))
+    hi_cap = {5: 20.0, 4: 12.0, 3: 6.5, 2: 2.5, 1: 0.6}[int(health_index)]
+    estimate = min(age_remaining, hi_cap)
+    return round(float(estimate), 1), "Heuristic estimate (age baseline + HI cap; not predictive RUL)"
+
+
+def assess_asset_health(
+    asset_id: str,
     asset_type: str,
     pd_type: str,
-    apparent_charge_pc: float,
+    estimated_severity_index: float,
     pulse_rate_pps: float,
-    pdiv_ratio: float,
-    install_year: int,
-    voltage_kv: float,
-    current_year: int = 2026
-) -> Dict[str, Any]:
-    """
-    Asset-specific Condition Monitoring & Predictive Maintenance (PdM) engine
-    modeled on Chapter 5 (Figure 5.1 & 5.2) of Haresh Kumar (2026):
-    - MV Underground Cables: focuses on void ionization, electrical treeing, water/moisture
-      in joints/terminations, and cable/joint replacement planning.
-    - MV Metal-Clad Switchgear: focuses on bus-bar/bushing insulation degradation,
-      surface tracking/contamination, compartment environment/heaters, and bay/bushing actions.
-    """
-    age_years = max(0, current_year - install_year)
+    age_years: float,
+    operating_voltage_kv: float = 11.0,
+    measured_pdiv_kv: Optional[float] = None,
+) -> HealthAssessment:
+    """Assess MV asset condition using explicit severity, PPS, and optional measured PDIV."""
+    q_norm = min(1.0, max(0.0, float(estimated_severity_index) / 100.0))
+    p_norm = min(1.0, max(0.0, float(pulse_rate_pps) / 2000.0))
 
-    # Severity score (0 to 100) from PD physics + PDIV proximity
-    q_norm = min(1.0, apparent_charge_pc / 500.0)
-    rate_norm = min(1.0, pulse_rate_pps / 600.0)
-    pdiv_stress = min(1.0, max(0.0, (pdiv_ratio - 0.85) / 1.15))
+    voltage_stress, pdiv_ratio, pdiv_note = _voltage_stress_factor(
+        operating_voltage_kv=operating_voltage_kv,
+        measured_pdiv_kv=measured_pdiv_kv,
+    )
+    s_norm = min(1.0, max(0.0, (voltage_stress - 0.5) / 1.1))
 
-    type_weight = {
-        "Internal": 1.18,  # Void / cavity discharges accelerate breakdown aggressively
-        "Surface": 1.05,   # Creeping/tracking along interfaces
-        "Corona": 0.78,    # Point/air discharge; less immediate bulk breakdown unless severe
-    }.get(pd_type, 1.0)
+    defect_weight = _defect_weight(pd_type)
+    age_factor = _age_factor(asset_type, age_years)
 
-    age_factor = min(1.25, 0.85 + 0.015 * age_years)
-    raw_risk = (42.0 * q_norm + 28.0 * rate_norm + 30.0 * pdiv_stress) * type_weight * age_factor
-    risk_score = float(min(100.0, max(0.0, raw_risk)))
+    # Bounded heuristic risk formula (0-100 scale)
+    raw_risk = (42.0 * q_norm + 28.0 * p_norm + 30.0 * s_norm) * defect_weight * age_factor
+    risk_score = round(min(100.0, max(0.0, raw_risk)), 1)
 
-    # Map risk_score -> Health Index (5 = best, 1 = worst)
-    if risk_score < 15.0:
-        health_index = 5
-    elif risk_score < 32.0:
-        health_index = 4
-    elif risk_score < 52.0:
-        health_index = 3
-    elif risk_score < 74.0:
-        health_index = 2
-    else:
-        health_index = 1
+    health_index, status_label = _risk_to_health_index(risk_score)
+    heuristic_rul, life_basis = _compute_heuristic_remaining_life(
+        asset_type=asset_type,
+        age_years=age_years,
+        health_index=health_index,
+    )
 
-    # Estimate Remaining Useful Life (RUL in years)
-    base_life = 28.0 if asset_type == "MV Cable" else 25.0
-    remaining_by_age = max(0.5, base_life - age_years)
-    pd_life_cap = {
-        5: 20.0,
-        4: 12.0,
-        3: 6.5,
-        2: 2.5,
-        1: 0.6,
-    }[health_index]
-    rul_years = round(float(min(remaining_by_age, pd_life_cap)), 1)
-
-    status_text, status_color = HEALTH_LABELS[health_index]
-
-    # Asset-specific maintenance actions & sensor guidance (Section 5.1 & 5.2)
     if asset_type == "MV Cable":
-        if health_index >= 4:
-            action_summary = "Log PD trend; continue routine periodic HFCT/UHF monitoring on cable sheath & joints."
-            detailed_steps = [
-                "Archive PRPD & DWT feature baseline in SCADA/CMMS history.",
-                "Verify earthing screen continuity and termination creepage distances.",
-                "Re-test on scheduled condition-monitoring interval (6–12 months)."
-            ]
-        elif health_index == 3:
-            action_summary = "Increase monitoring frequency; inspect cable joints/terminations for moisture or surface tracking."
-            detailed_steps = [
-                "Shorten PD polling interval to weekly/bi-weekly.",
-                "Perform localized HFCT + acoustic/UHF checks on splices and terminations.",
-                "Check moisture ingress / stress-cone seal integrity before winter/wet load peaks."
-            ]
-        elif health_index == 2:
-            action_summary = "Start planning process for cable section or joint/termination replacement."
-            detailed_steps = [
-                "Initiate outage planning, spare cable/joint procurement, and crew scheduling.",
-                "Run continuous trending on apparent charge (pC) and pulse repetition rate.",
-                "Avoid sustained overloading on affected MV feeder until intervention is scheduled."
-            ]
-        else:  # health_index == 1
-            action_summary = "High fault/breakdown risk: schedule immediate de-energization & cable/joint replacement."
-            detailed_steps = [
-                "Escalate critical alert to control room / SCADA operator immediately.",
-                "Transfer feeder load to alternate MV path if network topology allows.",
-                "Execute urgent replacement of degraded cable segment, joint, or termination."
-            ]
-        recommended_sensor = "HFCT (Earthing Conductor) + UHF / Acoustic at Joints & Terminations"
-    else:  # MV Switchgear
-        if health_index >= 4:
-            action_summary = "Log diagnostic result; maintain standard switchgear inspection & thermal/PD schedule."
-            detailed_steps = [
-                "Record baseline DWT signature and pulse count for compartment.",
-                "Verify compartment door seals and status indicators during routine walkdown.",
-                "Keep standard preventive maintenance interval."
-            ]
-        elif health_index == 3:
-            action_summary = "Increase inspection frequency; inspect bus-bar supports, insulators & compartment heaters."
-            detailed_steps = [
-                "Increase PD monitoring cadence and log phase-resolved patterns.",
-                "Inspect epoxy bushings, bus-bar supports, and barrier surfaces for tracking/dust.",
-                "Verify anti-condensation heaters and relative humidity inside switchgear panels."
-            ]
-        elif health_index == 2:
-            action_summary = "Plan targeted maintenance outage: clean/recondition insulation or replace degraded component."
-            detailed_steps = [
-                "Schedule planned bay outage with grid operations.",
-                "Inspect/clean bushings and bus-bar insulators or replace compromised bushing/support.",
-                "Re-verify PD levels post-maintenance before returning bay to normal load."
-            ]
-        else:  # health_index == 1
-            action_summary = "Critical switchgear insulation risk: isolate affected bay & replace/remediate immediately."
-            detailed_steps = [
-                "Trigger urgent substation alarm and coordinate immediate bay isolation.",
-                "Re-route load via bus coupler / parallel switchgear feeder.",
-                "Replace failed bushing/insulator assembly and perform acceptance PD check."
-            ]
-        recommended_sensor = "UHF Compartment Sensor + HFCT on Ground / D-dot Coupler"
+        sensor = "HFCT (Earthing Conductor) + UHF/Acoustic at Joints & Terminations"
+    else:
+        sensor = "TEV + UHF Sensor + Ultrasonic Inspection on Busbar/Breaker Bays"
 
-    return {
-        "health_index": health_index,
-        "status_text": status_text,
-        "status_color": status_color,
-        "risk_score": round(risk_score, 1),
-        "rul_years": rul_years,
-        "age_years": age_years,
-        "action_summary": action_summary,
-        "detailed_steps": detailed_steps,
-        "recommended_sensor": recommended_sensor,
-    }
+    if health_index <= 2:
+        action = "Escalate for outage planning, targeted cable/joint or bay inspection, and spare procurement."
+        checklist = [
+            "Verify waveform integrity and confirm no EMI/switching artifact before escalation.",
+            "Schedule qualified crew inspection and thermal/acoustic cross-check.",
+            "Prepare contingency switching plan under approved utility SOPs.",
+        ]
+    elif health_index == 3:
+        action = "Increase monitoring cadence and schedule targeted PD trending."
+        checklist = [
+            "Repeat HFCT capture across consecutive load cycles.",
+            "Log measured PDIV/PDEV if off-line or step-voltage test is available.",
+            "Review feeder loading limits with operations.",
+        ]
+    else:
+        action = "Maintain routine periodic PD screening and baseline archiving."
+        checklist = [
+            "Retain current waveform snapshot as reference baseline.",
+            "Verify sensor coupling and grounding continuity during next patrol.",
+        ]
+
+    notes = [
+        pdiv_note,
+        "Severity score is an uncalibrated proxy until IEC 60270 calibration is established.",
+        HUMAN_IN_THE_LOOP_MANDATE,
+    ]
+
+    return HealthAssessment(
+        asset_id=asset_id,
+        asset_type=asset_type,
+        pd_type=pd_type.strip().capitalize(),
+        estimated_severity_index=round(float(estimated_severity_index), 2),
+        pulse_rate_pps=round(float(pulse_rate_pps), 2),
+        operating_voltage_kv=float(operating_voltage_kv),
+        measured_pdiv_kv=measured_pdiv_kv,
+        measured_pdiv_ratio=pdiv_ratio,
+        voltage_stress_factor=voltage_stress,
+        risk_score=risk_score,
+        health_index=health_index,
+        status_label=status_label,
+        heuristic_remaining_life_years=heuristic_rul,
+        life_basis=life_basis,
+        recommended_sensor=sensor,
+        recommended_action=action,
+        checklist=checklist,
+        notes=notes,
+    )
