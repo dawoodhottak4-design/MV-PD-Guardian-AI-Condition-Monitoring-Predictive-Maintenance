@@ -105,26 +105,47 @@ def _safe_register_asset(
     lon: float,
     location_label: str,
 ) -> Tuple[bool, str]:
+    clean_id = asset_id.strip()
+    if not clean_id:
+        return False, "Asset ID cannot be empty."
+
     existing = get_all_assets()
     if isinstance(existing, pd.DataFrame) and not existing.empty:
         id_col = "asset_id" if "asset_id" in existing.columns else existing.columns[0]
-        if asset_id.strip() in set(existing[id_col].astype(str)):
-            return False, f"Asset ID '{asset_id}' already exists. Use a unique ID to avoid silent overwrite."
+        if clean_id in set(existing[id_col].astype(str)):
+            return False, f"Asset ID '{clean_id}' already exists. Use a unique ID to avoid silent overwrite."
 
     try:
-        register_asset(
-            asset_id=asset_id,
+        res = register_asset(
+            asset_id=clean_id,
             asset_type=asset_type,
             voltage_kv=voltage_kv,
             age_years=age_years,
             lat=lat,
             lon=lon,
             location_label=location_label,
+            allow_overwrite=False,
         )
     except TypeError:
-        register_asset(asset_id, asset_type, voltage_kv, age_years, lat, lon)
-    return True, f"Registered asset '{asset_id}'."
+        try:
+            res = register_asset(
+                asset_id=clean_id,
+                asset_type=asset_type,
+                voltage_kv=voltage_kv,
+                age_years=age_years,
+                lat=lat,
+                lon=lon,
+                location_label=location_label,
+            )
+        except TypeError:
+            register_asset(clean_id, asset_type, voltage_kv, age_years, lat, lon)
+            return True, f"Registered asset '{clean_id}'."
 
+    if isinstance(res, dict):
+        return bool(res.get("ok", True)), str(res.get("message", f"Registered asset '{clean_id}'."))
+    if isinstance(res, (tuple, list)) and len(res) >= 2:
+        return bool(res[0]), str(res[1])
+    return True, f"Registered asset '{clean_id}'."
 
 def _build_waveform_figure(df_wave: pd.DataFrame, pulse_indices: List[int]) -> go.Figure:
     fig = make_subplots(
