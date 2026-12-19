@@ -399,7 +399,30 @@ with tab_diag:
             seed=int(seed),
         )
         source_label = f"Synthetic Simulation ({defect_mode})"
+       is_uploaded_csv = uploaded_csv is not None
+        raw_source_name = (
+            f"Uploaded CSV ({uploaded_csv.name})"
+            if is_uploaded_csv
+            else f"Synthetic Simulation ({defect_mode})"
+        )
+        try:
+            df_wave, source_label, wave_warnings = _validate_and_tag_waveform(
+                df_wave,
+                grid_freq_hz=float(grid_freq_hz),
+                source_name=raw_source_name,
+                is_uploaded=is_uploaded_csv,
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            st.stop()
 
+        if is_uploaded_csv:
+            st.info("Dataset Source: **External / Uploaded CSV** — kept separate from synthetic benchmark training.")
+        else:
+            st.caption("Dataset Source: **Synthetic Simulation** — prototype waveform, not a field capture.")
+
+        for w in wave_warnings:
+            st.warning(w)
     hfct_signal = df_wave["hfct_signal"].to_numpy(dtype=np.float64)
     pulse_indices = segment_pd_pulses(hfct_signal, threshold_pu=float(pulse_threshold))
 
