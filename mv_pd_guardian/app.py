@@ -444,7 +444,10 @@ with tab_diag:
 
     st.subheader(f"Active Source: {source_label}")
     st.plotly_chart(_build_waveform_figure(df_wave, pulse_indices), use_container_width=True)
-
+    st.plotly_chart(
+            _build_prpd_figure(df_wave, pulse_indices, grid_freq_hz=float(grid_freq_hz)),
+            use_container_width=True,
+        )
     st.markdown(
         f"**Classification Status:** `{predicted_class}` "
         + (f"(confidence: {confidence:.2f})" if confidence > 0 else "(no trained bundle loaded; showing profile)")
