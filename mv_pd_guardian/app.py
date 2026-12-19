@@ -46,7 +46,87 @@ HUMAN_IN_THE_LOOP_TEXT = (
     "remain strictly under qualified utility personnel and approved SOPs. "
     "AI/diagnostic outputs never independently authorize field actions."
 )
+def _validate_and_tag_waveform(
+    df_wave: pd.DataFrame,
+    grid_freq_hz: float,
+    source_name: str,
+    is_uploaded: bool,
+) -> Tuple[pd.DataFrame, str, List[str]]:
+    warnings: List[str] = []
+    out = df_wave.copy()
 
+    if "hfct_signal" not in out.columns:
+        raise ValueError("Uploaded CSV must contain a 'hfct_signal' column.")
+
+    out["hfct_signal"] = pd.to_numeric(out["hfct_signal"], errors="coerce").fillna(0.0)
+    n = len(out)
+
+    if "time_ms" not in out.columns:
+        period_ms = 1000.0 / max(1.0, float(grid_freq_hz))
+        out["time_ms"] = np.linspace(0.0, period_ms, n, endpoint=False)
+        warnings.append("Missing 'time_ms' column; synthesized phase-reference timeline from grid frequency.")
+    else:
+        out["time_ms"] = pd.to_numeric(out["time_ms"], errors="coerce").ffill().bfill().fillna(0.0)
+
+    if "voltage_kv" not in out.columns:
+        t_s = out["time_ms"].to_numpy(dtype=np.float64) / 1e3
+        out["voltage_kv"] = np.sin(2.0 * np.pi * float(grid_freq_hz) * t_s)
+        warnings.append("Missing 'voltage_kv' column; using unit sine reference for PRPD phase mapping.")
+
+    dataset_source = "uploaded_real_or_external_csv" if is_uploaded else "synthetic_simulation"
+    out["dataset_source"] = dataset_source
+    return out, source_name, warnings
+
+
+def _build_prpd_figure(
+    df_wave: pd.DataFrame,
+    pulse_indices: List[int],
+    grid_freq_hz: float,
+) -> go.Figure:
+    time_ms = df_wave["time_ms"].to_numpy(dtype=np.float64)
+    hfct = df_wave["hfct_signal"].to_numpy(dtype=np.float64)
+    period_ms = 1000.0 / max(1.0, float(grid_freq_hz))
+
+    valid_idx = [i for i in pulse_indices if 0 <= i < len(hfct)]
+    phases_deg = ((time_ms[valid_idx] % period_ms) / period_ms) * 360.0 if valid_idx else np.array([])
+    amps_pu = np.abs(hfct[valid_idx]) if valid_idx else np.array([])
+
+    phase_grid = np.linspace(0.0, 360.0, 360)
+    voltage_ref = np.sin(np.deg2rad(phase_grid))
+
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    if len(valid_idx):
+        fig.add_trace(
+            go.Scatter(
+                x=phases_deg,
+                y=amps_pu,
+                mode="markers",
+                name="PRPD Pulses (|HFCT| p.u.)",
+                marker=dict(size=6, opacity=0.75),
+            ),
+            secondary_y=False,
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=phase_grid,
+            y=voltage_ref,
+            mode="lines",
+            name="Phase Reference (sin φ)",
+            line=dict(dash="dash"),
+        ),
+        secondary_y=True,
+    )
+
+    fig.update_layout(
+        title="Phase-Resolved Partial Discharge (PRPD) Pattern",
+        height=380,
+        margin=dict(l=20, r=20, t=45, b=20),
+    )
+    fig.update_xaxes(title_text="Phase Angle (degrees, 0°–360°)", range=[0, 360])
+    fig.update_yaxes(title_text="Pulse Amplitude (p.u.)", secondary_y=False)
+    fig.update_yaxes(title_text="Reference Voltage (norm.)", secondary_y=True, showgrid=False)
+    return fig
 
 # --- Top Helpers ---
 def _field(obj: Any, key: str, default: Any = None) -> Any:
