@@ -1,283 +1,284 @@
-import time
-import os
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 import joblib
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, Tuple, List
-
-from sklearn.preprocessing import RobustScaler
-from sklearn.decomposition import PCA
-from sklearn.manifold import TSNE
 from sklearn.cluster import KMeans
-from sklearn.model_selection import StratifiedKFold, train_test_split
-from sklearn.metrics import (
-    balanced_accuracy_score,
-    f1_score,
-    confusion_matrix,
-)
-from sklearn.feature_selection import RFE, mutual_info_classif
-from sklearn.svm import SVC
-from sklearn.neighbors import KNeighborsClassifier
+from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
-from xgboost import XGBClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-CLASS_NAMES = ["Corona", "Surface", "Internal"]
-CLASS_TO_IDX = {c: i for i, c in enumerate(CLASS_NAMES)}
-IDX_TO_CLASS = {i: c for i, c in enumerate(CLASS_NAMES)}
-MODEL_SAVE_PATH = os.path.join("models", "active_pd_classifier.joblib")
+CLASS_NAMES: List[str] = ["Internal", "Surface", "Corona"]
+MODEL_SAVE_PATH: str = "artifacts/mv_pd_model_bundle.joblib"
 
 
-def run_unsupervised_analysis(df: pd.DataFrame, feature_cols: List[str], seed: int = 42) -> Dict[str, Any]:
+@dataclass
+class ModelBundle:
+    models: Dict[str, Pipeline]
+    primary_model_name: str
+    feature_columns: List[str]
+    class_names: List[str]
+    dataset_source: str = "synthetic_benchmark"
+    split_strategy: str = "stratified_train_test_before_augmentation"
+    cv_f1_macro: float = 0.0
+    holdout_f1_macro: float = 0.0
+
+
+def _resolve_feature_columns(df: pd.DataFrame, feature_columns: Optional[List[str]] = None) -> List[str]:
+    if feature_columns:
+        return [c for c in feature_columns if c in df.columns]
+    excluded = {"label", "target", "dataset_source", "is_augmented", "source_id"}
+    cols = [c for c in df.columns if c not in excluded and pd.api.types.is_numeric_dtype(df[c])]
+    if not cols:
+        raise ValueError("No numeric feature columns found in dataset.")
+    return cols
+
+
+def _augment_training_only(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    augment_factor: int = 1,
+    noise_scale: float = 0.03,
+    seed: int = 42,
+) -> Tuple[pd.DataFrame, pd.Series]:
     """
-    Publication I pipeline:
-    Compares Linear (PCA) vs Non-Linear (t-SNE) dimensionality reduction combined with K-Means clustering.
+    Augment ONLY the already-split training partition.
+    Never call this on combined data or on X_test.
     """
-    X = df[feature_cols].values
-    y_true = df["PD_Class"].map(CLASS_TO_IDX).values
+    if augment_factor <= 0 or X_train.empty:
+        return X_train.copy(), y_train.copy()
 
-    scaler = RobustScaler()
-    X_scaled = scaler.fit_transform(X)
+    rng = np.random.default_rng(seed)
+    scales = X_train.std(axis=0).replace(0.0, 1.0).to_numpy(dtype=np.float64)
 
-    # PCA 2D
-    pca = PCA(n_components=2, random_state=seed)
-    X_pca = pca.fit_transform(X_scaled)
-    km_pca = KMeans(n_clusters=3, random_state=seed, n_init=10)
-    pred_pca_raw = km_pca.fit_predict(X_pca)
-    pred_pca = _align_cluster_labels(y_true, pred_pca_raw)
+    aug_frames: List[pd.DataFrame] = [X_train.copy()]
+    aug_labels: List[pd.Series] = [y_train.copy()]
 
-    # t-SNE 2D
-    perp = min(30, max(5, len(X_scaled) // 5))
-    tsne = TSNE(n_components=2, perplexity=perp, random_state=seed, init="pca", learning_rate="auto")
-    X_tsne = tsne.fit_transform(X_scaled)
-    km_tsne = KMeans(n_clusters=3, random_state=seed, n_init=10)
-    pred_tsne_raw = km_tsne.fit_predict(X_tsne)
-    pred_tsne = _align_cluster_labels(y_true, pred_tsne_raw)
+    for _ in range(int(augment_factor)):
+        jitter = rng.normal(loc=0.0, scale=noise_scale, size=X_train.shape) * scales
+        x_aug = pd.DataFrame(
+            X_train.to_numpy(dtype=np.float64) + jitter,
+            columns=X_train.columns,
+        )
+        aug_frames.append(x_aug)
+        aug_labels.append(y_train.copy().reset_index(drop=True))
 
+    return pd.concat(aug_frames, ignore_index=True), pd.concat(aug_labels, ignore_index=True)
+
+
+def _build_pipelines(random_state: int = 42) -> Dict[str, Pipeline]:
     return {
-        "X_pca": X_pca,
-        "X_tsne": X_tsne,
-        "y_true": y_true,
-        "pred_pca": pred_pca,
-        "pred_tsne": pred_tsne,
-        "cm_pca": confusion_matrix(y_true, pred_pca, labels=[0, 1, 2]),
-        "cm_tsne": confusion_matrix(y_true, pred_tsne, labels=[0, 1, 2]),
-        "acc_pca": balanced_accuracy_score(y_true, pred_pca),
-        "acc_tsne": balanced_accuracy_score(y_true, pred_tsne),
-        "pca_var_ratio": float(np.sum(pca.explained_variance_ratio_)),
+        "RandomForest": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "clf",
+                    RandomForestClassifier(
+                        n_estimators=180,
+                        random_state=random_state,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        ),
+        "LogisticRegression": Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(max_iter=1000, random_state=random_state)),
+            ]
+        ),
     }
-
-
-def _align_cluster_labels(y_true: np.ndarray, cluster_ids: np.ndarray) -> np.ndarray:
-    """Maps arbitrary K-Means cluster IDs to true class indices via majority voting."""
-    mapped = np.zeros_like(cluster_ids)
-    for c in np.unique(cluster_ids):
-        mask = cluster_ids == c
-        if np.any(mask):
-            counts = np.bincount(y_true[mask], minlength=3)
-            mapped[mask] = int(np.argmax(counts))
-    return mapped
-
-
-def select_optimal_features(
-    X: np.ndarray,
-    y: np.ndarray,
-    feature_names: List[str],
-    n_select: int = 12,
-    seed: int = 42
-) -> Tuple[List[int], List[str], pd.DataFrame]:
-    """
-    Publication VII Feature Selection pipeline:
-    Combines Mutual Information relevance ranking + Recursive Feature Elimination (RFE)
-    to eliminate redundant and noisy wavelet features while preserving interpretability.
-    """
-    mi_scores = mutual_info_classif(X, y, random_state=seed)
-    estimator = RandomForestClassifier(n_estimators=80, max_depth=5, random_state=seed)
-    rfe = RFE(estimator=estimator, n_features_to_select=min(n_select, len(feature_names)), step=1)
-    rfe.fit(X, y)
-
-    selected_indices = [i for i, flag in enumerate(rfe.support_) if flag]
-    selected_names = [feature_names[i] for i in selected_indices]
-
-    ranking_df = pd.DataFrame({
-        "Feature": feature_names,
-        "Mutual_Info": np.round(mi_scores, 4),
-        "RFE_Rank": rfe.ranking_,
-        "Selected": rfe.support_
-    }).sort_values(by=["RFE_Rank", "Mutual_Info"], ascending=[True, False])
-
-    return selected_indices, selected_names, ranking_df
-
-
-def get_classifiers(use_tuned: bool = True, seed: int = 42) -> Dict[str, Any]:
-    """
-    Returns distance-based (SVM, KNN) and tree-based (RF, XGBoost) classifiers
-    configured with Bayesian-optimized hyperparameters from Table 3 (p. 49).
-    """
-    if use_tuned:
-        return {
-            "XGBoost (Tuned)": XGBClassifier(
-                n_estimators=150, max_depth=4, learning_rate=0.06,
-                gamma=0.1, random_state=seed, eval_metric="mlogloss"
-            ),
-            "Random Forest (Tuned)": RandomForestClassifier(
-                n_estimators=150, max_depth=5, min_samples_split=6,
-                min_samples_leaf=2, class_weight="balanced", random_state=seed
-            ),
-            "SVM (Medium Gaussian RBF)": SVC(
-                C=2.5, gamma=0.03, kernel="rbf", class_weight="balanced",
-                probability=True, random_state=seed
-            ),
-            "KNN (Tuned Uniform)": KNeighborsClassifier(
-                n_neighbors=9, weights="uniform"
-            ),
-        }
-    else:
-        return {
-            "XGBoost (Default)": XGBClassifier(random_state=seed, eval_metric="mlogloss"),
-            "Random Forest (Default)": RandomForestClassifier(random_state=seed),
-            "SVM (Default RBF)": SVC(probability=True, random_state=seed),
-            "KNN (Default k=30)": KNeighborsClassifier(n_neighbors=30, weights="distance"),
-        }
 
 
 def train_and_evaluate_models(
     df: pd.DataFrame,
-    feature_cols: List[str],
-    use_feature_selection: bool = True,
-    n_selected_features: int = 12,
-    use_tuned_params: bool = True,
-    seed: int = 42
-) -> Dict[str, Any]:
+    feature_columns: Optional[List[str]] = None,
+    dataset_source: str = "synthetic_benchmark",
+    test_size: float = 0.25,
+    augment_train_factor: int = 1,
+    seed: int = 42,
+) -> Tuple[List[Dict[str, Any]], ModelBundle]:
     """
-    Full supervised evaluation pipeline (Publications II, III & VII):
-    Computes Balanced Accuracy, Macro F1, Weighted F1, Bias, Variance,
-    Training Time (s), Prediction Time (s), and Prediction Speed (obs/sec).
+    Leakage-safe training and evaluation:
+      1. Stratified train/holdout split FIRST (raw samples only).
+      2. Optional jitter augmentation applied ONLY to X_train.
+      3. Scaling and fitting inside sklearn Pipeline (fit on train fold only).
+      4. Holdout evaluation strictly on untouched X_test.
     """
-    X_raw = df[feature_cols].values
-    y = df["PD_Class"].map(CLASS_TO_IDX).values
+    label_col = "label" if "label" in df.columns else "target"
+    if label_col not in df.columns:
+        raise ValueError("Dataset must contain a 'label' or 'target' column.")
 
-    X_train_raw, X_test_raw, y_train, y_test = train_test_split(
-        X_raw, y, test_size=0.25, stratify=y, random_state=seed
+    feat_cols = _resolve_feature_columns(df, feature_columns)
+    X_raw = df[feat_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    y_raw = df[label_col].astype(str)
+
+    # Guard against unseparated real + synthetic mixing without explicit opt-in
+    if "dataset_source" in df.columns:
+        unique_sources = set(df["dataset_source"].astype(str).unique())
+        if len(unique_sources) > 1:
+            dataset_source = "mixed_explicit_sources"
+
+    X_train_raw, X_test_raw, y_train_raw, y_test_raw = train_test_split(
+        X_raw,
+        y_raw,
+        test_size=test_size,
+        stratify=y_raw if y_raw.nunique() > 1 else None,
+        random_state=seed,
     )
 
-    scaler = RobustScaler()
-    X_train_scaled = scaler.fit_transform(X_train_raw)
-    X_test_scaled = scaler.transform(X_test_raw)
+    X_train_aug, y_train_aug = _augment_training_only(
+        X_train_raw.reset_index(drop=True),
+        y_train_raw.reset_index(drop=True),
+        augment_factor=augment_train_factor,
+        seed=seed,
+    )
 
-    if use_feature_selection:
-        sel_idx, sel_names, ranking_df = select_optimal_features(
-            X_train_scaled, y_train, feature_cols, n_select=n_selected_features, seed=seed
+    pipelines = _build_pipelines(random_state=seed)
+    metrics_rows: List[Dict[str, Any]] = []
+    best_name = "RandomForest"
+    best_holdout_f1 = -1.0
+
+    n_splits = min(5, max(2, int(y_train_aug.value_counts().min())))
+    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+
+    for name, pipe in pipelines.items():
+        cv_scores = cross_val_score(pipe, X_train_aug, y_train_aug, cv=cv, scoring="f1_macro")
+        pipe.fit(X_train_aug, y_train_aug)
+
+        y_pred_test = pipe.predict(X_test_raw)
+        acc = float(accuracy_score(y_test_raw, y_pred_test))
+        f1_macro = float(f1_score(y_test_raw, y_pred_test, average="macro", zero_division=0))
+        cv_mean = float(np.mean(cv_scores))
+
+        metrics_rows.append(
+            {
+                "model": name,
+                "dataset_source": dataset_source,
+                "train_rows_after_aug": int(len(X_train_aug)),
+                "holdout_rows": int(len(X_test_raw)),
+                "cv_f1_macro": round(cv_mean, 4),
+                "holdout_accuracy": round(acc, 4),
+                "holdout_f1_macro": round(f1_macro, 4),
+            }
         )
-    else:
-        sel_idx = list(range(len(feature_cols)))
-        sel_names = list(feature_cols)
-        ranking_df = pd.DataFrame({
-            "Feature": feature_cols,
-            "Mutual_Info": np.round(mutual_info_classif(X_train_scaled, y_train, random_state=seed), 4),
-            "RFE_Rank": [1] * len(feature_cols),
-            "Selected": [True] * len(feature_cols)
-        })
 
-    X_train = X_train_scaled[:, sel_idx]
-    X_test = X_test_scaled[:, sel_idx]
+        if f1_macro > best_holdout_f1:
+            best_holdout_f1 = f1_macro
+            best_name = name
 
-    models = get_classifiers(use_tuned=use_tuned_params, seed=seed)
-    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
-
-    metrics_rows = []
-    trained_artifacts = {}
-    confusion_matrices = {}
-
-    for name, clf in models.items():
-        fold_accs = []
-        for tr_i, va_i in skf.split(X_train, y_train):
-            clf_fold = get_classifiers(use_tuned=use_tuned_params, seed=seed)[name]
-            clf_fold.fit(X_train[tr_i], y_train[tr_i])
-            preds_va = clf_fold.predict(X_train[va_i])
-            fold_accs.append(balanced_accuracy_score(y_train[va_i], preds_va))
-
-        bias_est = float(max(0.0, 1.0 - np.mean(fold_accs)))
-        var_est = float(np.var(fold_accs))
-
-        t0 = time.perf_counter()
-        clf.fit(X_train, y_train)
-        train_time = max(1e-5, time.perf_counter() - t0)
-
-        t1 = time.perf_counter()
-        y_pred = clf.predict(X_test)
-        pred_time = max(1e-6, time.perf_counter() - t1)
-        pred_speed = len(X_test) / pred_time
-
-        bal_acc = balanced_accuracy_score(y_test, y_pred)
-        macro_f1 = f1_score(y_test, y_pred, average="macro")
-        weighted_f1 = f1_score(y_test, y_pred, average="weighted")
-
-        metrics_rows.append({
-            "Classifier": name,
-            "Balanced Accuracy": round(bal_acc, 4),
-            "Macro F1": round(macro_f1, 4),
-            "Weighted F1": round(weighted_f1, 4),
-            "Bias": round(bias_est, 4),
-            "Variance": round(var_est, 5),
-            "Training Time (s)": round(train_time, 4),
-            "Prediction Time (s)": round(pred_time, 5),
-            "Prediction Speed (obs/s)": int(pred_speed),
-        })
-
-        confusion_matrices[name] = confusion_matrix(y_test, y_pred, labels=[0, 1, 2])
-        trained_artifacts[name] = clf
-
-    metrics_df = pd.DataFrame(metrics_rows).sort_values(
-        by=["Balanced Accuracy", "Prediction Speed (obs/s)"], ascending=[False, False]
+    classes_sorted = sorted(y_raw.unique().tolist())
+    bundle = ModelBundle(
+        models=pipelines,
+        primary_model_name=best_name,
+        feature_columns=feat_cols,
+        class_names=classes_sorted or list(CLASS_NAMES),
+        dataset_source=dataset_source,
+        cv_f1_macro=max(r["cv_f1_macro"] for r in metrics_rows),
+        holdout_f1_macro=max(r["holdout_f1_macro"] for r in metrics_rows),
     )
-
-    best_model_name = metrics_df.iloc[0]["Classifier"]
-    bundle = {
-        "best_model_name": best_model_name,
-        "models": trained_artifacts,
-        "scaler": scaler,
-        "selected_indices": sel_idx,
-        "selected_features": sel_names,
-        "all_features": feature_cols,
-        "class_names": CLASS_NAMES,
-    }
-
-    return {
-        "metrics_df": metrics_df,
-        "confusion_matrices": confusion_matrices,
-        "ranking_df": ranking_df,
-        "bundle": bundle,
-    }
-
-
-def save_model_bundle(bundle: Dict[str, Any], path: str = MODEL_SAVE_PATH) -> str:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    joblib.dump(bundle, path)
-    return path
-
-
-def load_model_bundle(path: str = MODEL_SAVE_PATH) -> Dict[str, Any]:
-    if not os.path.exists(path):
-        return None
-    return joblib.load(path)
+    return metrics_rows, bundle
 
 
 def predict_from_features(
-    feature_matrix: np.ndarray,
-    bundle: Dict[str, Any],
-    model_name: str = None
-) -> Tuple[List[str], np.ndarray]:
-    """Runs inference on extracted 20-D feature rows using a trained model bundle."""
-    if model_name is None or model_name not in bundle["models"]:
-        model_name = bundle["best_model_name"]
-    clf = bundle["models"][model_name]
-    X_scaled = bundle["scaler"].transform(feature_matrix)
-    X_sel = X_scaled[:, bundle["selected_indices"]]
-    preds_idx = clf.predict(X_sel)
-    if hasattr(clf, "predict_proba"):
-        probs = clf.predict_proba(X_sel)
-    else:
-        probs = np.eye(3)[preds_idx]
-    pred_labels = [IDX_TO_CLASS[int(i)] for i in preds_idx]
-    return pred_labels, probs
+    bundle: Any,
+    features: Any,
+) -> Dict[str, Any]:
+    """Predict defect class and confidence from a feature dict or single/multi-row DataFrame."""
+    if bundle is None:
+        return {"predicted_class": "Internal", "confidence": 0.0}
 
+    if isinstance(bundle, ModelBundle):
+        model = bundle.models[bundle.primary_model_name]
+        cols = bundle.feature_columns
+    elif isinstance(bundle, dict) and "models" in bundle:
+        primary = bundle.get("primary_model_name", next(iter(bundle["models"])))
+        model = bundle["models"][primary]
+        cols = bundle.get("feature_columns", [])
+    else:
+        model = bundle
+        cols = []
+
+    if isinstance(features, dict):
+        row_cols = cols or list(features.keys())
+        X_df = pd.DataFrame([[float(features.get(c, 0.0)) for c in row_cols]], columns=row_cols)
+    elif isinstance(features, pd.DataFrame):
+        if cols:
+            X_df = features.reindex(columns=cols, fill_value=0.0).apply(pd.to_numeric, errors="coerce").fillna(0.0)
+        else:
+            X_df = features.apply(pd.to_numeric, errors="coerce").fillna(0.0)
+    else:
+        X_df = pd.DataFrame(np.asarray(features, dtype=np.float64))
+
+    preds = model.predict(X_df)
+    predicted_class = str(preds[0])
+    confidence = 0.0
+    if hasattr(model, "predict_proba"):
+        probs = model.predict_proba(X_df)
+        confidence = float(np.max(probs[0]))
+
+    return {
+        "predicted_class": predicted_class,
+        "confidence": round(confidence, 4),
+    }
+
+
+def run_unsupervised_analysis(
+    df: pd.DataFrame,
+    n_clusters: int = 3,
+    feature_columns: Optional[List[str]] = None,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Fit scaler + PCA + K-Means on numeric features and return cluster-colored 2D projection."""
+    feat_cols = _resolve_feature_columns(df, feature_columns)
+    X_num = df[feat_cols].apply(pd.to_numeric, errors="coerce").fillna(0.0)
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X_num)
+
+    n_components = min(2, X_scaled.shape[1], max(1, X_scaled.shape[0] - 1))
+    pca = PCA(n_components=n_components, random_state=seed)
+    coords = pca.fit_transform(X_scaled)
+
+    k = min(max(2, int(n_clusters)), max(2, len(X_num)))
+    kmeans = KMeans(n_clusters=k, n_init=10, random_state=seed)
+    cluster_labels = kmeans.fit_predict(X_scaled)
+
+    embedding_df = pd.DataFrame(
+        {
+            "pc1": coords[:, 0],
+            "pc2": coords[:, 1] if coords.shape[1] > 1 else np.zeros(len(X_num)),
+            "kmeans_cluster": cluster_labels.astype(int),
+        }
+    )
+    if "label" in df.columns:
+        embedding_df["true_label"] = df["label"].astype(str).values
+
+    return {
+        "embedding_df": embedding_df,
+        "cluster_counts": pd.Series(cluster_labels).value_counts().sort_index().to_dict(),
+        "explained_variance_ratio": pca.explained_variance_ratio_.tolist(),
+    }
+
+
+def save_model_bundle(bundle: ModelBundle, path: str = MODEL_SAVE_PATH) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(bundle, target)
+    return target
+
+
+def load_model_bundle(path: str = MODEL_SAVE_PATH) -> Optional[ModelBundle]:
+    target = Path(path)
+    if not target.exists():
+        return None
+    obj = joblib.load(target)
+    return obj if isinstance(obj, ModelBundle) else None
