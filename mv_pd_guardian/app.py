@@ -399,7 +399,7 @@ with tab_diag:
             seed=int(seed),
         )
         source_label = f"Synthetic Simulation ({defect_mode})"
-       is_uploaded_csv = uploaded_csv is not None
+        is_uploaded_csv = uploaded_csv is not None
         raw_source_name = (
             f"Uploaded CSV ({uploaded_csv.name})"
             if is_uploaded_csv
